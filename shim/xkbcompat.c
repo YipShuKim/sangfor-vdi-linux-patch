@@ -17,9 +17,18 @@
  *   2. 无论哪条路径，只要 desc 的 names->keycodes 为空，就强制设成 "evdev"
  *      （symbols/types/compat 也补成合理值），让客户端走 evdev 表。
  * 其它进程完全原样透传。
+ *
+ * 已在 Pop!_OS 26.04 / COSMIC / Xwayland 实测：XkbGetKeyboard(0x7f) 与 0xff
+ * 均返回 NULL，0x3f 可以成功；重建后客户端日志从 "using kbd mapping" 变为
+ * "using evdev mapping"，实测扫描码 ↑328 ↓336 ←331 →333、Home 327、End 335、
+ * PgUp 329、PgDn 337、Insert 338、Delete 339 全部正确。
+ *
+ * 本文件不直接链接 libX11：XInternAtom 也通过 RTLD_NEXT 获取，使 shim 只依赖
+ * libc，避免 /etc/ld.so.preload 把 libX11 额外带进每个进程。
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,8 +38,16 @@
 typedef XkbDescPtr (*get_kbd_fn)(Display *, unsigned int, unsigned int);
 typedef XkbDescPtr (*get_map_fn)(Display *, unsigned int, unsigned int);
 typedef int (*get_names_fn)(Display *, unsigned int, XkbDescPtr);
+typedef Atom (*intern_atom_fn)(Display *, const char *, int);
 
 static int g_active = -1;
+
+static Atom shim_intern_atom(Display *dpy, const char *name)
+{
+    static intern_atom_fn real_intern;
+    if (!real_intern) real_intern = (intern_atom_fn)dlsym(RTLD_NEXT, "XInternAtom");
+    return real_intern ? real_intern(dpy, name, False) : None;
+}
 
 static const char *self_name(void)
 {
@@ -45,8 +62,18 @@ static const char *self_name(void)
 static void loghit(const char *msg)
 {
     const char *lp = getenv("XKBCOMPAT_LOG");
-    FILE *f = fopen(lp && *lp ? lp : "/tmp/xkbcompat.log", "a");
-    if (f) { fprintf(f, "%s %s\n", self_name(), msg); fclose(f); }
+    const char *path = lp && *lp ? lp : "/tmp/xkbcompat.log";
+    /* vdi_session 以 root 运行；O_NOFOLLOW 防止日志路径被换成符号链接。 */
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        FILE *f = fdopen(fd, "a");
+        if (f) {
+            fprintf(f, "%s %s\n", self_name(), msg);
+            fclose(f);
+        } else {
+            close(fd);
+        }
+    }
 }
 
 static int active(void)
@@ -71,11 +98,11 @@ static int fix_names(Display *dpy, XkbDescPtr d)
         if (!d->names) return 0;
     }
     nm = d->names;
-    if (nm->keycodes == None) { nm->keycodes = XInternAtom(dpy, "evdev", False); changed = 1; }
-    if (nm->symbols  == None) nm->symbols  = XInternAtom(dpy, "pc", False);
-    if (nm->types    == None) nm->types    = XInternAtom(dpy, "complete", False);
-    if (nm->compat   == None) nm->compat   = XInternAtom(dpy, "complete", False);
-    if (nm->geometry == None) nm->geometry = XInternAtom(dpy, "pc(pc105)", False);
+    if (nm->keycodes == None) { nm->keycodes = shim_intern_atom(dpy, "evdev"); changed = 1; }
+    if (nm->symbols  == None) nm->symbols  = shim_intern_atom(dpy, "pc");
+    if (nm->types    == None) nm->types    = shim_intern_atom(dpy, "complete");
+    if (nm->compat   == None) nm->compat   = shim_intern_atom(dpy, "complete");
+    if (nm->geometry == None) nm->geometry = shim_intern_atom(dpy, "pc(pc105)");
     return changed;
 }
 

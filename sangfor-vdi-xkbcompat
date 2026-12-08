@@ -97,11 +97,13 @@ build_shim() {
     [ -n "$cc" ] || die "未找到 C 编译器，请先安装 gcc"
     # 需要 libX11 头文件（Fedora: libX11-devel，Debian/Ubuntu: libx11-dev）
     run mkdir -p "$SHIM_DIR"
+    # 不链接 libX11：shim 里的 XInternAtom 运行时经 RTLD_NEXT 取，产物只依赖 libc，
+    # 避免 /etc/ld.so.preload 把 libX11 额外带进系统里的每一个进程。
     if [ "$OPT_DRY_RUN" -eq 1 ]; then
-        log "[dry-run] $cc -shared -fPIC -O2 -o $SHIM_LIB $src/$SRC_NAME -ldl -lX11"
+        log "[dry-run] $cc -shared -fPIC -O2 -o $SHIM_LIB $src/$SRC_NAME -ldl"
         return 0
     fi
-    if ! "$cc" -shared -fPIC -O2 -Wall -o "$SHIM_LIB" "$src/$SRC_NAME" -ldl -lX11 2>/tmp/.xkbcompat.build.err; then
+    if ! "$cc" -shared -fPIC -O2 -Wall -o "$SHIM_LIB" "$src/$SRC_NAME" -ldl 2>/tmp/.xkbcompat.build.err; then
         err "shim 编译失败。若提示找不到 X11/XKBlib.h，请安装 libX11 开发包："
         err "  Fedora: sudo dnf install -y libX11-devel    Debian/Ubuntu: sudo apt install -y libx11-dev"
         sed 's/^/    /' /tmp/.xkbcompat.build.err >&2 || true
@@ -163,6 +165,13 @@ do_apply() {
     build_shim
     add_preload
 
+    if [ "$OPT_DRY_RUN" -eq 0 ]; then
+        # 命中日志由 root 预创建，防止 /tmp 里被他人预先放置符号链接：
+        # shim 以 O_NOFOLLOW 打开，日志为 root:root 644。
+        rm -f "$HIT_LOG"
+        install -o root -g root -m 644 /dev/null "$HIT_LOG"
+    fi
+
     if [ "$OPT_DRY_RUN" -eq 1 ]; then
         log ""
         log "[dry-run] 上面是将执行的动作，未改动任何文件"
@@ -198,6 +207,10 @@ do_verify() {
         found=1
         if grep -qa "libxkbcompat" "/proc/$pid/maps" 2>/dev/null; then
             ok "运行中的 vdi_session/rapp_session（pid $pid）已加载 shim"
+        elif ! head -c 1 "/proc/$pid/maps" >/dev/null 2>&1; then
+            # setuid root 进程受 ptrace 限制，普通用户读不到 maps；
+            # 不能据此判断“未加载”，以命中日志为准。
+            info "会话 pid $pid 是 setuid root，/proc/$pid/maps 不可读；以命中日志为准"
         else
             warn "运行中的 vdi_session/rapp_session（pid $pid）未加载 shim —— 重新打开云桌面后生效"
         fi
@@ -205,7 +218,11 @@ do_verify() {
     [ "$found" -eq 0 ] && info "当前没有运行中的云桌面会话（下次打开时生效）"
 
     # 命中日志（有则说明客户端确实调到了修正后的 keymap）
-    if [ -s "$HIT_LOG" ]; then
+    if grep -q '^vdi_session ' "$HIT_LOG" 2>/dev/null; then
+        ok "vdi_session 已实际调用修正逻辑（命中日志 $HIT_LOG）"
+        n="$(grep -c "rebuild\|forced\|names already ok" "$HIT_LOG" 2>/dev/null || echo 0)"
+        info "命中日志共 $n 条相关记录"
+    elif [ -s "$HIT_LOG" ]; then
         n="$(grep -c "rebuild\|forced\|names already ok" "$HIT_LOG" 2>/dev/null || echo 0)"
         ok "命中日志 $HIT_LOG 有 $n 条记录（说明客户端已调用修正逻辑）"
     else

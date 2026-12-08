@@ -1,20 +1,22 @@
 # 深信服 VDI Linux 客户端补丁
 
 **让深信服 aDesk / VDI 的 Linux 客户端在 Ubuntu 24.04+、Debian 12+、Linux Mint 22+、
-Fedora 40+ 等新系统上装得上、连得通。**
+Pop!_OS 26.04+、Fedora 40+ 等新系统上装得上、连得通。**
 
 官方客户端（`com.sangfor.vdi` 5.9.x）是在 Ubuntu 16.04/18.04 时代构建的，直接装到新系统上
 会依次遇到**库版本不对 → 点图标没反应 → 登录框不出现 → 登录成功但打不开桌面**。
-本项目按发行版拆成三个互相独立的补丁，每个都能单独执行、重复执行、完整撤销。
+本项目按发行版/桌面环境拆成互相独立的补丁，每个都能单独执行、重复执行、完整撤销。
 
 | 文件 | 面向 | 做什么 |
 |---|---|---|
-| `sangfor-vdi-ubuntu` | Ubuntu / Debian / Mint 等 deb 系 | **只做兼容库**：OpenLDAP 2.4、OpenSSL 1.0、Qt4、系统识别、setuid 程序的库路径。客户端用 apt 正常安装 |
+| `sangfor-vdi-ubuntu` | Ubuntu / Debian / Mint / Pop!_OS 等 deb 系 | **只做兼容库**：OpenLDAP 2.4、OpenSSL 1.0、Qt4、系统识别、setuid 程序的库路径。客户端用 apt 正常安装 |
 | `sangfor-vdi-fedora` | Fedora / RHEL 系 | **从装客户端开始**：解官方 Ubuntu deb、执行其 `postinst`、装系统缺包，再打 Fedora 需要的兼容补丁 |
 | `sangfor-vdi-xkbcompat` | **Wayland 会话必装**（Xorg 不需要） | 修复云桌面里 ↑↓←→ / Home / End / Insert / Delete 等扩展键失效或错乱（XWayland 键盘描述 bug）。独立文件，可单独开关 |
+| `sangfor-vdi-cosmic` | Pop!_OS / COSMIC（Wayland + XWayland） | 修复 setuid `vdi_session` 连不上 Xwayland 导致“组件连接超时”，以及 `vdi_bar` 顶部控制栏透明区被合成成黑带。**只改当前用户，无需 sudo**，可单独开关 |
 | `sangfor-vdi-keepalive` | 均可（可选） | 关闭客户端 20 分钟固定计时登出。独立文件，可单独开关 |
 
-`shim/` 目录下是上述补丁编译用到的 C 源码（OpenLDAP 桩库、保活 shim、Wayland 键盘 shim），不需要手动处理。
+`shim/` 目录下是上述补丁用到的 C 源码（OpenLDAP 桩库、保活 shim、Wayland 键盘 shim）和
+COSMIC 的两个小脚本（`xhost` 自启、`vdi_bar` shape 监听），不需要手动处理。
 
 ## 快速开始
 
@@ -35,6 +37,24 @@ sudo ./sangfor-vdi-ubuntu verify     # 核对结果
 ```
 
 之后从应用菜单点 **VDI** 即可。
+
+### Pop!_OS / COSMIC
+
+先按上面的 Ubuntu 步骤装客户端并跑 `sangfor-vdi-ubuntu apply`，再补 Wayland 键盘与
+COSMIC 合成/授权问题：
+
+```bash
+sudo ./sangfor-vdi-xkbcompat apply   # Wayland 下方向键/扩展键
+./sangfor-vdi-cosmic apply           # 不要加 sudo：只改当前桌面用户
+./sangfor-vdi-cosmic verify
+```
+
+`cosmic apply` 会写入两个登录自启项（root X 授权、`vdi_bar` shape 监听）并立即生效，
+无需重新登录；重新打开一次云桌面即可确认。撤销用 `./sangfor-vdi-cosmic revert`。
+
+> `xhost +SI:localuser:root` 会给本机 root 打开 Xwayland 访问权限（只限本机 root 用户，
+> 不是 `xhost +`）。这是 setuid `vdi_session` 以 root 身份连接 X 的必要条件，
+> 但确实放宽了 X 访问控制；`revert` 会移除该授权。
 
 ### Fedora / RHEL 系
 
@@ -77,7 +97,7 @@ sudo ./sangfor-vdi-keepalive revert    # 恢复厂商默认
 表现为"明明开了保活还是 20 分钟准时登出"）。客户端升级后 `bin/` 被覆盖，仍需重跑
 主补丁 `apply` + 保活 `apply`。
 
-## 三份补丁各做什么
+## 各补丁做什么
 
 ### `sangfor-vdi-ubuntu`：五个兼容问题
 
@@ -87,7 +107,7 @@ sudo ./sangfor-vdi-keepalive revert    # 恢复厂商默认
 | 2 | `libssl.so.1.0.0: no version information available`，或 `libssl.so.10 => not found` | 客户端多个二进制硬依赖 OpenSSL 1.0；新系统只有 OpenSSL 3 | 客户端自带 1.0.2k 时就地使用；缺失时从 Ubuntu 18.04 补 `libssl.so.10` |
 | 3 | 点图标无反应；`vdi_super_agent` 反复重启；日志 `get system name failed` | `super_agent` 用 `grep -w ID /etc/os-release` 判断系统，只认 `ubuntu/kylin/uos/centos`。`linuxmint`/`debian` 会让它 `exit(255)`，不创建 `super_agent.sock`，GUI 随即判定"另一个登录窗口在运行"而退出 | 只给 `vdi_super_agent.service` 挂载一份 `ID=ubuntu` 的 os-release 副本（systemd `BindReadOnlyPaths`），系统其余部分不受影响 |
 | 4 | 登录框不出现、CPU 100% | 依赖 Qt4。新发行版多数已移除；有的版本（如 rock-core PPA 的 `4.8.7+dfsg-7ubuntu4rock8`）会在 `QAbstractItemView::setItemDelegate → QMap` 迭代中死循环 | 使用 Ubuntu 官方构建的 Qt4 4.8.7，放到客户端 RPATH 里写死的 `/usr/local/Trolltech/Qt-4.8.7/lib` |
-| 5 | 登录成功后卡在"正在连接会话"，最终报**检测到客户端组件连接超时** | `vdi_session` / `rapp_session` 带 **setuid 位**。动态链接器对 setuid 程序会忽略 `LD_LIBRARY_PATH`，包装脚本对它无效，子进程加载不到 OpenLDAP 2.4，70ms 内退出 | 单独建 `compat/ldso/`，只放不与系统同名冲突的库，通过 `/etc/ld.so.conf.d/sangfor-vdi-compat.conf` 加入默认搜索路径 |
+| 5 | 登录成功后卡在"正在连接会话"，最终报**检测到客户端组件连接超时** | `vdi_session` / `rapp_session` 带 **setuid 位**。动态链接器对 setuid 程序会忽略 `LD_LIBRARY_PATH`，包装脚本对它无效，子进程加载不到 OpenLDAP 2.4，70ms 内退出。COSMIC 下还叠加一层：root 身份连 Xwayland 被拒 | 单独建 `compat/ldso/`，只放不与系统同名冲突的库，通过 `/etc/ld.so.conf.d/sangfor-vdi-compat.conf` 加入默认搜索路径；COSMIC 用 `sangfor-vdi-cosmic` 补 root X 授权 |
 
 ### `sangfor-vdi-fedora`：Fedora 上额外踩到的坑
 
@@ -150,6 +170,12 @@ else                           用 XT 回退表;  // 扩展键全错
 unnamed, messes up spice VM keyboard」** 的同类问题，官方 spice-gtk/QEMU 早已修，只有这个
 闭源客户端没有。
 
+Pop!_OS 26.04 / COSMIC / Xwayland 实测补充：`XkbGetKeyboard` 对 `0x7f`
+（`XkbAllComponentsMask`，客户端实际使用的掩码）和 `0xff` 都返回 NULL，而 `0x3f` 可以成功；
+`XkbGetMap(XkbAllClientInfoMask)+XkbGetNames(XkbAllNamesMask)` 重建可行。修正后客户端日志从
+`init_key_map: using kbd mapping` 变为 `using evdev mapping`，注入实测扫描码全部正确：
+`↑328 ↓336 ←331 →333`、Home 327、End 335、PgUp 329、PgDn 337、Insert 338、Delete 339。
+
 实现：`shim/xkbcompat.c` 编译成 `LD_PRELOAD` 库，只在 `vdi_session` / `rapp_session` 进程中：
 
 1. `XkbGetKeyboard` 返回 NULL 时用 `XkbGetMap`+`XkbGetNames(XkbAllNamesMask)` 重建键盘描述；
@@ -162,12 +188,50 @@ unnamed, messes up spice VM keyboard」** 的同类问题，官方 spice-gtk/QEM
 通过 **`/etc/ld.so.preload`** 让库生效（与当初 setuid 程序加载 OpenLDAP 2.4 同一个道理）。
 shim 内部按进程名自我限制，仅对这两个进程起作用。`revert` 会移除该 preload 行并删除 shim。
 
+shim 编译时**不链接 libX11**：`XInternAtom` 同样通过 `dlsym(RTLD_NEXT)` 获取，产物只依赖
+libc，避免 `/etc/ld.so.preload` 把 libX11 额外带进系统里的每一个进程。命中日志以
+`O_NOFOLLOW` 打开，`apply` 会预创建 `root:root 644` 的 `/tmp/xkbcompat.log`，避免 setuid
+程序写日志时被 `/tmp` 里的符号链接利用。
+
 生效方式：`apply` 后需**重新打开一次云桌面**（新起 `vdi_session`）。验证可看 `verify` 输出，
-或 `/tmp/xkbcompat.log`（客户端每次调用修正逻辑都会记一行）。
+或 `/tmp/xkbcompat.log`（客户端每次调用修正逻辑都会记一行）。setuid 进程的
+`/proc/<pid>/maps` 对普通用户通常不可读，此时 `verify` 会明确提示“以命中日志为准”，
+不会误报为未加载。
+
+### `sangfor-vdi-cosmic`：Pop!_OS / COSMIC 的两个额外问题
+
+**面向 COSMIC（Wayland + Xwayland）桌面；GNOME/KDE 下通常不需要。** 与其它补丁不同，这个
+脚本**以桌面用户身份运行，不要加 sudo**：它只改 `~/.config/autostart` 和
+`${XDG_DATA_HOME:-~/.local/share}/sangfor-vdi-cosmic`。
+
+| 现象 | 根因 | 处理 |
+|---|---|---|
+| 登录成功，打开云桌面时最终报**检测到客户端组件连接超时** | `vdi_session` / `rapp_session` 带 setuid 位，以 root 身份运行；Xwayland 每次图形登录都会重置访问控制，默认只放行当前本地用户。root 连 X 被拒（`Authorization required, but no authorization protocol specified`），会话进程随即退出 | 登录自启执行 `xhost +SI:localuser:root`（只放行本机 root，不是 `xhost +`）；`apply` 也会立即补一次 |
+| 云桌面顶部控制栏下方出现一条**黑带 / 贴图错误** | `vdi_bar` 是 depth-32（ARGB）的 override-redirect 窗口，Qt4 又给它设了 XShape 遮罩。COSMIC/Xwayland 对带 shape 的 ARGB 窗口按不透明表面合成，透明区域被画黑 | 常驻监听窗口树，发现 `WM_CLASS` 为 `vdi_bar` 且带 bounding shape 就用 `XShapeCombineMask(..., SHAPE_SET, None)` 清除，合成器改用逐像素 alpha |
+
+实现文件：
+
+- `shim/cosmic_root_xhost.sh`：检测 `DISPLAY`（默认 `:1`），最多重试 30 秒补 root X 授权。
+- `shim/cosmic_bar_noshape.py`：2 秒一轮遍历 X 窗口树；安装 `XSetErrorHandler` 忽略窗口销毁
+  产生的 `BadWindow`，避免会话切换时监听整体退出。`--check` 只检查不修改，有带 shape 的
+  `vdi_bar` 时返回 1。
+- `shim/cosmic_bar_watch.sh`：守护循环，Python 异常退出后 2 秒重启；`flock` 防止 `apply`
+  与登录自启同时起两个实例。
+
+安装后写入两个 XDG autostart 项（`vdi-root-xhost.desktop`、`vdi-bar-no-shape.desktop`），
+systemd 的 `xdg-autostart-generator` 会把它们翻译成
+`app-vdi\x2droot\x2dxhost@autostart.service` 与 `app-vdi\x2dbar\x2dno\x2dshape@autostart.service`。
+`apply` 会立即启动这两项并手工兜底拉起监听；`verify` 检查文件、`xhost` 中的 root 条目、
+监听进程和 `--check` 结果；`revert` 停监听、删自启项、移除 root X 授权。
+
+> 安全说明：`xhost +SI:localuser:root` 放宽的是**本机 root 用户**对当前 Xwayland 的访问，
+> 不是对整个网络开放。setuid 程序无法通过 `LD_PRELOAD` 注入，root X 授权只能在外层完成。
+> 不需要时随时 `revert`；Xwayland 重新登录后也会恢复默认。
 
 ## 命令与选项
 
-三个脚本的参数一致：`-y/--yes` 不询问、`--dry-run` 只打印、`-v/--verbose` 调试信息、`-h/--help`。
+各脚本都支持 `--dry-run` 只打印、`-v/--verbose` 调试信息、`-h/--help`；主补丁另有
+`-y/--yes` 不询问。`sangfor-vdi-cosmic` 没有交互提示，也不接受 `-y`。
 
 | `sangfor-vdi-ubuntu` | 作用 |
 |---|---|
@@ -198,6 +262,12 @@ shim 内部按进程名自我限制，仅对这两个进程起作用。`revert` 
 | `apply` | 编译 shim 并写入 `/etc/ld.so.preload`（需重新打开云桌面生效） |
 | `verify` | 检查 shim、preload 记录，以及运行中的会话是否已加载 |
 | `revert` | 从 preload 移除记录并删除 shim |
+
+| `sangfor-vdi-cosmic` | 作用（**以桌面用户运行，不加 sudo**） |
+|---|---|
+| `apply` | 安装 `xhost` 自启与 shape 监听，并立即生效（幂等） |
+| `verify` | 检查文件、root X 授权、监听进程与 `vdi_bar` shape |
+| `revert` | 停止监听、删除自启项、撤销 root X 授权 |
 
 ## 兼容库从哪来
 
@@ -244,11 +314,20 @@ sudo BIONIC_BASE=http://mirror.example.com/ubuntu/pool ./sangfor-vdi-ubuntu appl
 ├── bin/
 │   ├── vdi_local_client        # 包装脚本：设置 LD_LIBRARY_PATH 后 exec 真身
 │   └── vdi_local_client.real   # 原二进制
-└── lib/                        # 客户端自带库，不改动
+└── lib/                        # 客户端自带库；需要时同步 Heimdal 组供 setuid 使用
 
 /usr/local/Trolltech/Qt-4.8.7/lib/    # 官方 Qt4 4.8.7（如果系统 Qt4 不可用）
 /etc/systemd/system/vdi_super_agent.service.d/compat-os-release.conf
 /etc/ld.so.conf.d/sangfor-vdi-compat.conf   # 指向 compat/ldso（setuid 程序用）
+
+~/.local/share/sangfor-vdi-cosmic/      # 仅 COSMIC 补丁；当前用户
+├── cosmic_root_xhost.sh                # 登录后补 root X 授权
+├── cosmic_bar_watch.sh                 # vdi_bar 监听守护循环
+└── cosmic_bar_noshape.py               # 清除 bounding shape / --check
+
+~/.config/autostart/
+├── vdi-root-xhost.desktop               # 登录自启：xhost
+└── vdi-bar-no-shape.desktop             # 登录自启：shape 监听
 ```
 
 包装脚本放在**原文件名**上、真身改名 `.real`，是因为客户端内部有多处硬编码调用
@@ -302,6 +381,19 @@ Delete 等扩展键会失效或错乱（XWayland 键盘描述 bug，见上）。
 **进了云桌面后方向键 / Home / End / Insert / Delete 不管用，但字母数字正常？**
 这是 XWayland 下客户端把扩展键翻译成错误扫描码（或直接丢弃）导致的，不是网络也不是我们
 其它补丁的问题。装 `sangfor-vdi-xkbcompat` 并重新打开一次云桌面即可；Xorg 会话没有这个问题。
+
+**Pop!_OS / COSMIC 上按 Ubuntu 步骤打完补丁，仍然打不开云桌面或顶部有黑带？**
+这是 COSMIC 的两个额外问题，`sangfor-vdi-ubuntu` 不覆盖：
+
+- 打开桌面报“检测到客户端组件连接超时”：`vdi_session` 以 setuid root 运行，而 Xwayland
+  登录时只放行本地用户。自查 `DISPLAY=:1 xhost` 是否有 `SI:localuser:root`；没有就运行
+  `./sangfor-vdi-cosmic apply`。
+- 顶部控制栏底部透明区变成黑带：`vdi_bar` 的 ARGB 窗口带 XShape，COSMIC 按不透明合成。
+  自查 `python3 ~/.local/share/sangfor-vdi-cosmic/cosmic_bar_noshape.py --check`，
+  输出 `shaped: 0` 为正常；否则确认监听进程在跑。
+
+这两个问题都不影响 Fedora/GNOME 的既有结论；`sangfor-vdi-cosmic` 只针对 COSMIC，且只改
+当前用户，可单独 `revert`。
 
 **登录时报"登录异常，请检查网络和服务器地址"？**
 这个提示名不副实，实际与网络无关：登录前的请求都发往 `127.0.0.1:31113`，那是本地
@@ -358,8 +450,9 @@ sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor
 
 ## 已知限制
 
-- **已验证环境**：Linux Mint 22.3（Ubuntu 24.04 用户空间）与 Fedora 45，均为 x86_64。
-  其他发行版应能工作但未逐一验证，首次使用建议先 `diagnose` 再 `apply`。
+- **已验证环境**：Linux Mint 22.3（Ubuntu 24.04 用户空间）、Fedora 45（GNOME/Wayland）与
+  Pop!_OS 26.04 LTS（COSMIC/Wayland），均为 x86_64。其他发行版应能工作但未逐一验证，
+  首次使用建议先 `diagnose` 再 `apply`。
 - Fedora 上 USB 重定向不可用（见上）。
 - 如果系统里装了有缺陷的 Qt4（如 rock-core），补丁只是绕开它（RPATH 优先加载内置版本），
   不会卸载系统包；其他依赖该系统 Qt4 的程序仍可能受影响。
@@ -372,6 +465,27 @@ sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor
 - 仅适配 glibc 系（Debian/Ubuntu/Fedora 等），不适用于 musl 发行版（Alpine 等）。
 - 保活 shim 与客户端版本绑定，升级后自动失效（回到厂商默认行为）。
 - `sangfor-vdi-xkbcompat` 只影响 `vdi_session`/`rapp_session`，但通过 `/etc/ld.so.preload` 全局预加载；shim 内部按进程名自我限制，其它进程不做任何事（文件写错 glibc 只会打印一行 `cannot be preloaded` 并继续，不会导致无法开机）。
+- `sangfor-vdi-cosmic` 只针对 COSMIC 的合成与 Xwayland 授权行为；GNOME/KDE 下不要装。
+  `xhost +SI:localuser:root` 会放宽本机 root 对当前 X 会话的访问，退出会话即失效，`revert`
+  也会移除；对多用户共用同一 X 会话的环境需自行评估。
+- **同版本自更新循环未包含在本仓库**：Pop!_OS 上曾遇到客户端在版本已经相同的情况下仍判定
+  `CHECK_VER success:false`，进入 `client update! quit client and wait to start` 循环。
+  这是升级判定/服务端下发的行为，本机只做过不对二进制落盘的临时绕过，没有做成补丁——
+  正确做法是让管理员核对 VDC 下发的客户端版本与更新策略。它不是 `sangfor-vdi-ubuntu`
+  能修的库/环境问题。
+
+### Pop!_OS 上已确认但无需补丁的细节
+
+- 不要为凑 OpenLDAP 去替换成 Debian 的真实 `libldap`，否则会牵出 Heimdal 系依赖
+  （`libgssapi.so.3`、`libkrb5.so.26` 等），而客户端在 VDI 路径上并不调用 LDAP。
+  `sangfor-vdi-ubuntu` 的桩库策略正是为了避免这条链。
+- 若选了带 Heimdal 依赖的真实 OpenLDAP 2.4，除 `compat/ldso/` 外还要把整组 Heimdal 库
+  放进客户端 vendor `lib/`：`vdi_session` 是 setuid 程序，安全模式只查 RPATH
+  （`/usr/local/sangfor/vdiclient/lib/`）与 `ld.so.cache`，缺一个就会
+  `libgssapi.so.3: cannot open shared object file` 后立刻退出。Pop!_OS 上实测过这一层。
+- `vdi_session` 的 setuid 位必须保留；用 `LD_PRELOAD` 或以普通用户重打包都不是正确修法。
+  root X 授权与 `ld.so.preload` 分别解决“连 X”和“加载键盘 shim”两件事，彼此不能替代；
+  兼容库路径又是第三件，三者缺一都会表现成“组件连接超时”。
 
 ## 免责声明
 
@@ -407,6 +521,20 @@ Fedora Linux 45（Workstation，x86_64，kernel 7.2.15，Wayland 会话）：
 - OpenLDAP 走桩库路径（Fedora 原生 2.4 无 `OPENLDAP_2.4_2` 版本定义）
 - USB 重定向不可用，已停用 `vdi_usbipd`
 
+Pop!_OS 26.04 LTS（COSMIC，Xwayland `:1`，客户端 5.9.6.2154）上对应修复的实测结果：
+
+- `XkbGetKeyboard(0x7f/0xff)` 返回 NULL，`0x3f` 成功；`XkbGetMap`+`XkbGetNames` 可重建。
+  带 shim 后同一调用返回有效描述，`keycodes` atom 为 `evdev_aliases(qwerty)`；产物
+  `readelf -d` 仅有 `libc.so.6`。
+- 新起 `vdi_session` 加载 shim，客户端日志由 `using kbd mapping` 变为 `using evdev mapping`；
+  注入实测 ↑328 ↓336 ←331 →333、Home 327、End 335、PgUp 329、PgDn 337、Insert 338、
+  Delete 339 全部正确。
+- 云桌面顶部控制栏出现后，`vdi_bar` 的 bounding shape 被清除（日志
+  `stripped bounding shape from 0x...`），全部 `vdi_bar` 窗口 `shaped=False`；会话切换时
+  `BadWindow` 只打印 `ignored X error`，监听继续运行；手工杀掉 Python 子进程后守护循环
+  2 秒内重启。
+- `DISPLAY=:1 xhost` 中可见 `SI:localuser:root`；移除后重新执行自启单元可恢复。
+
 ### 空闲登出的排查数据
 
 | 结论 | 依据 |
@@ -422,7 +550,7 @@ Fedora Linux 45（Workstation，x86_64，kernel 7.2.15，Wayland 会话）：
 ## 从单脚本版本迁移
 
 早期版本是单个 `sangfor-vdi-linux-patch`，把 Ubuntu 与 Fedora 的处理揉在一起，并把保活做成
-`--disable-idle-logout` 选项。现在拆成三个文件：
+`--disable-idle-logout` 选项。现在按发行版与桌面环境拆成多个独立脚本：
 
 | 旧 | 新 |
 |---|---|
