@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+#
+# sangfor-vdi-cosmic
+#
+# Pop!_OS / COSMIC（Wayland + Xwayland）下的两个额外兼容问题，独立可选补丁：
+#
+#   1. vdi_session / rapp_session 是 setuid root 程序，而 Xwayland 每次图形登录
+#      都会重置访问控制，只放行当前本地用户。root 身份连 X 被拒，打开云桌面时
+#      报“检测到客户端组件连接超时”。修复：图形登录后自动执行
+#          xhost +SI:localuser:root
+#
+#   2. vdi_bar（云桌面顶部控制栏）是 depth-32 ARGB 窗口，Qt4 又给它设了 XShape。
+#      COSMIC/Xwayland 对带 shape 的 ARGB 窗口按不透明表面合成，透明区域被画成
+#      一条黑带（“贴图错误”）。修复：常驻监听，发现 vdi_bar 带 bounding shape
+#      就清除，让合成器改用逐像素 alpha。
+#
+# 本补丁只改当前桌面用户：~/.config/autostart 与 ~/.local/share，无需 sudo。
+#
+# 用法：
+#   ./sangfor-vdi-cosmic apply     # 安装并立即生效
+#   ./sangfor-vdi-cosmic verify    # 检查文件、root X 授权、监听与 shape
+#   ./sangfor-vdi-cosmic revert    # 撤销并恢复原始行为
+#
+# apply 后无需重新登录；若当前会话还没有 vdi_bar，监听会在它出现后 2 秒内清理。
+
+set -o pipefail
+
+PATCH_VERSION="1.0"
+
+SELF_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/sangfor-vdi-cosmic"
+AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+XHOST_DESKTOP="$AUTOSTART_DIR/vdi-root-xhost.desktop"
+BAR_DESKTOP="$AUTOSTART_DIR/vdi-bar-no-shape.desktop"
+XHOST_UNIT='app-vdi\x2droot\x2dxhost@autostart.service'
+BAR_UNIT='app-vdi\x2dbar\x2dno\x2dshape@autostart.service'
+
+OPT_DRY_RUN=0
+OPT_VERBOSE=0
+
+C_RED="" C_GRN="" C_YEL="" C_BLU="" C_RST=""
+if [ -t 1 ]; then
+    C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YEL=$'\033[33m'; C_BLU=$'\033[34m'; C_RST=$'\033[0m'
+fi
+log()  { printf '%s\n' "$*"; }
+info() { printf '%s[*]%s %s\n' "$C_BLU" "$C_RST" "$*"; }
+ok()   { printf '%s[+]%s %s\n' "$C_GRN" "$C_RST" "$*"; }
+warn() { printf '%s[!]%s %s\n' "$C_YEL" "$C_RST" "$*"; }
+err()  { printf '%s[x]%s %s\n' "$C_RED" "$C_RST" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+dbg()  { [ "$OPT_VERBOSE" -eq 1 ] && printf '[D] %s\n' "$*"; return 0; }
+
+run() {
+    if [ "$OPT_DRY_RUN" -eq 1 ]; then
+        printf '[dry-run]'; printf ' %q' "$@"; printf '\n'
+        return 0
+    fi
+    "$@"
+}
+
+require_user() {
+    [ "$(id -u)" -ne 0 ] || die "请以桌面登录用户运行，不要用 sudo/root：本补丁只改该用户的 ~/.config 与 X 授权。"
+}
+
+detect_display() {
+    if [ -z "${DISPLAY:-}" ]; then
+        local sock
+        for sock in /tmp/.X11-unix/X*; do
+            [ -e "$sock" ] && DISPLAY=":${sock##*/X}"
+        done
+    fi
+    export DISPLAY="${DISPLAY:-:1}"
+}
+
+shim_src() {
+    local f="$SELF_DIR/shim/$1"
+    [ -f "$f" ] || die "找不到 shim/$1（应与本脚本同级的 shim/ 目录）"
+    printf '%s' "$f"
+}
+
+install_shim() {
+    local name="$1" mode="$2" src
+    src="$(shim_src "$name")"
+    run mkdir -p "$DATA_DIR"
+    run install -m "$mode" "$src" "$DATA_DIR/$name"
+}
+
+write_desktop() {
+    local file="$1" name="$2" comment="$3" exec="$4"
+    if [ "$OPT_DRY_RUN" -eq 1 ]; then
+        log "[dry-run] write $file -> $exec"
+        return 0
+    fi
+    cat > "$file" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+Comment=$comment
+Exec=$exec
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+    chmod 644 "$file"
+}
+
+systemd_user() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    [ -n "${XDG_RUNTIME_DIR:-}" ] || return 1
+    systemctl --user "$@" >/dev/null 2>&1
+}
+
+start_now() {
+    detect_display
+
+    # 立即补 root X 授权；autostart 在下次登录还会再补一次。
+    if [ "$OPT_DRY_RUN" -eq 0 ]; then
+        "$DATA_DIR/cosmic_root_xhost.sh" >/dev/null 2>&1 \
+            || warn "root X 授权失败（DISPLAY=$DISPLAY）；下次图形登录会重试"
+    fi
+
+    # 优先让 systemd 拉起 autostart 单元，进程随用户会话管理；
+    # 环境里没有 systemd 用户实例时再手工 setsid。
+    if [ "$OPT_DRY_RUN" -eq 0 ]; then
+        systemd_user daemon-reload || true
+        systemd_user start "$XHOST_UNIT" || true
+        systemd_user start "$BAR_UNIT" || true
+    fi
+
+    if [ "$OPT_DRY_RUN" -eq 0 ] && ! pgrep -f "$DATA_DIR/cosmic_bar_watch.sh" >/dev/null 2>&1; then
+        if command -v setsid >/dev/null 2>&1; then
+            setsid "$DATA_DIR/cosmic_bar_watch.sh" >/dev/null 2>&1 </dev/null &
+        else
+            nohup "$DATA_DIR/cosmic_bar_watch.sh" >/dev/null 2>&1 </dev/null &
+        fi
+        info "已手工拉起 shape 监听"
+    fi
+}
+
+do_apply() {
+    need_root_reject
+    detect_display
+    [ -S "/tmp/.X11-unix/X${DISPLAY#:}" ] \
+        || warn "本机没有 $DISPLAY 的 X socket；如果当前不是图形会话，登录后 autostart 会生效"
+    case "${XDG_SESSION_TYPE:-}" in
+        x11) warn "当前是 Xorg 会话；本补丁主要针对 Wayland/XWayland，Xorg 下通常不需要" ;;
+    esac
+
+    log "sangfor-vdi-cosmic $PATCH_VERSION"
+    install_shim cosmic_root_xhost.sh 755
+    install_shim cosmic_bar_watch.sh 755
+    install_shim cosmic_bar_noshape.py 644
+    run mkdir -p "$AUTOSTART_DIR"
+    write_desktop "$XHOST_DESKTOP" "VDI root X access" \
+        "Allow setuid sangfor vdi_session (runs as root) to connect to Xwayland" \
+        "$DATA_DIR/cosmic_root_xhost.sh"
+    write_desktop "$BAR_DESKTOP" "VDI bar alpha fix" \
+        "Remove vdi_bar XShape mask so COSMIC composites its ARGB alpha correctly" \
+        "$DATA_DIR/cosmic_bar_watch.sh"
+
+    start_now
+
+    if [ "$OPT_DRY_RUN" -eq 1 ]; then
+        log ""
+        log "[dry-run] 上面是将执行的动作，未改动任何文件"
+        return 0
+    fi
+    log ""
+    ok "已安装到 $DATA_DIR，并写入 $AUTOSTART_DIR"
+    info "root X 授权与 vdi_bar shape 监听已尝试启动；重开一次云桌面可立即确认效果。"
+    info "自查：$(basename "$0") verify"
+}
+
+need_root_reject() { require_user; }
+
+do_verify() {
+    local rc=0 shaped_out
+    detect_display
+
+    for f in "$DATA_DIR/cosmic_root_xhost.sh" "$DATA_DIR/cosmic_bar_watch.sh" \
+             "$DATA_DIR/cosmic_bar_noshape.py"; do
+        if [ -f "$f" ]; then ok "文件已安装: $f"; else err "缺少: $f"; rc=1; fi
+    done
+    for f in "$XHOST_DESKTOP" "$BAR_DESKTOP"; do
+        if [ -f "$f" ]; then ok "自启项已安装: $f"; else err "缺少: $f"; rc=1; fi
+    done
+
+    if DISPLAY="$DISPLAY" xhost 2>/dev/null | grep -q 'SI:localuser:root'; then
+        ok "root 已获 X 访问授权（DISPLAY=$DISPLAY）"
+    else
+        err "root 尚未获 X 访问授权（DISPLAY=$DISPLAY）"
+        rc=1
+    fi
+
+    if pgrep -f "$DATA_DIR/cosmic_bar_watch.sh" >/dev/null 2>&1; then
+        ok "vdi_bar shape 监听正在运行"
+    else
+        err "vdi_bar shape 监听未运行"
+        rc=1
+    fi
+
+    if [ -f "$DATA_DIR/cosmic_bar_noshape.py" ]; then
+        if shaped_out="$(DISPLAY="$DISPLAY" python3 "$DATA_DIR/cosmic_bar_noshape.py" --check 2>&1)"; then
+            ok "vdi_bar shape 检查通过"
+        else
+            err "仍有 vdi_bar 带 shape"
+            rc=1
+        fi
+        printf '%s\n' "$shaped_out" | sed 's/^/    /'
+    fi
+
+    if command -v systemctl >/dev/null 2>&1 && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        info "autostart 单元: root=${XHOST_UNIT} bar=${BAR_UNIT}"
+    fi
+    return "$rc"
+}
+
+do_revert() {
+    need_root_reject
+    detect_display
+
+    log "将撤销 sangfor-vdi-cosmic："
+    if [ "$OPT_DRY_RUN" -eq 0 ]; then
+        systemd_user stop "$BAR_UNIT" || true
+        systemd_user stop "$XHOST_UNIT" || true
+        pkill -f "$DATA_DIR/cosmic_bar_watch.sh" >/dev/null 2>&1 || true
+        pkill -f "$DATA_DIR/cosmic_bar_noshape.py" >/dev/null 2>&1 || true
+    fi
+    run rm -f "$XHOST_DESKTOP" "$BAR_DESKTOP"
+    if [ "$OPT_DRY_RUN" -eq 0 ]; then
+        systemd_user daemon-reload || true
+        DISPLAY="$DISPLAY" xhost -SI:localuser:root >/dev/null 2>&1 || true
+    fi
+    run rm -rf "$DATA_DIR"
+    if [ "$OPT_DRY_RUN" -eq 0 ]; then
+        rm -f "${XDG_RUNTIME_DIR:-/tmp}/sangfor-vdi-bar-${UID}.lock" 2>/dev/null || true
+    fi
+    ok "已撤销（Xwayland 重新登录后恢复只放行本地用户；vdi_bar 会重新按原始 alpha 合成）"
+}
+
+usage() {
+    cat <<EOF
+sangfor-vdi-cosmic $PATCH_VERSION
+
+Pop!_OS / COSMIC（Wayland + Xwayland）额外兼容补丁：
+  - setuid vdi_session 的 root X 访问（登录自启 xhost）
+  - vdi_bar 顶部控制栏 ARGB + XShape 黑带（常驻清除 bounding shape）
+
+用法: $(basename "$0") <命令> [选项]
+
+命令:
+  apply     安装自启项并立即生效（只改当前用户，无需 sudo）
+  verify    检查文件、root X 授权、监听进程与 vdi_bar shape
+  revert    停止监听、删除自启项并撤销 root X 授权
+
+选项:
+  --dry-run     只打印将执行的操作
+  -v, --verbose 输出调试信息
+  -h, --help    显示帮助
+
+说明:
+  vdi_session 带 setuid 位，动态链接器会忽略 LD_PRELOAD/LD_LIBRARY_PATH，
+  所以 root X 授权只能由外层 xhost 完成；Xwayland 每次登录都会重置该授权。
+EOF
+}
+
+main() {
+    local cmd=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            apply|verify|revert) [ -z "$cmd" ] && cmd="$1" ;;
+            --dry-run) OPT_DRY_RUN=1 ;;
+            -v|--verbose) OPT_VERBOSE=1 ;;
+            -h|--help) usage; exit 0 ;;
+            *) err "未知参数: $1"; usage; exit 2 ;;
+        esac
+        shift
+    done
+    [ -z "$cmd" ] && { usage; exit 2; }
+    case "$cmd" in
+        apply)  do_apply ;;
+        verify) do_verify ;;
+        revert) do_revert ;;
+    esac
+}
+
+main "$@"
