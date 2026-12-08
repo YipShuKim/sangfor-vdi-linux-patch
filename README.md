@@ -48,7 +48,7 @@ sudo ./sangfor-vdi-fedora verify
 
 `apply` 会依次：装系统缺的包（`dpkg`/`gcc`/`binutils`/`librtmp` 等）→ 解 deb 数据段
 （只写 `/opt/apps` 与 `/usr/share/{applications,icons}`）→ 执行 deb 自带的 `postinst configure`
-→ 处理 Fedora 上的兼容问题 → 若当前有图形会话，最后把 `vdi_super_agent` 与
+→ 处理 Fedora 上的兼容问题（含修正登录自启动）→ 若当前有图形会话，最后把 `vdi_super_agent` 与
 `vdi_webui_agent` 真正拉起来并核对 `127.0.0.1:31113` 是否在监听。只想装客户端时用
 `sudo ./sangfor-vdi-fedora install --deb ...`。
 
@@ -102,6 +102,7 @@ sudo ./sangfor-vdi-keepalive revert    # 恢复厂商默认
 | `is_installing_depend` 残留 | `postinst` 创建该标记，正常由 `install_depend.sh` 完成后删除；该脚本只认 Ubuntu/Kylin/UOS，在 Fedora 上永远不删。客户端读到此文件就认为依赖不完整（`CHECK_VER` 返回 `success:false`，日志 `client update! quit client and wait to start`） | 依赖齐备后自动清除 |
 | `DISPLAY` 被算成 `<本机IP>:0` | GNOME 的 XWayland 只监听 unix socket，TCP 形式连不上 → `vdi_tray: cannot connect to X server <ip>` → 托盘死 → 客户端判定 `Session start process was canceled` 并退回资源列表 | 包装脚本检测到 `/tmp/.X11-unix/X0` 时把 IP 形式改写成 `:0`，并补 `XAUTHORITY=/run/user/<uid>/.mutter-Xwaylandauth.*` |
 | `vdi_webui_agent` 不在跑，登录报「登录异常,请检查网络和服务器地址」 | 登录前请求都发往 `127.0.0.1:31113`，而该 agent 只在图形登录时由 `vdi-autostart` 拉起。补丁刚打完、图形会话却建立得比补丁早时，autostart 早已跑过，agent 不会自己出现（`apply` 原本只重启 `vdi_super_agent`） | `apply` 末尾检测 31113 是否在监听，没有就按活动图形会话的 `DISPLAY`/`XAUTHORITY` 以该用户拉起 `vdi_webui_agent.sh`；`verify` 也会一起检查 |
+| **重启后又报「登录异常」**（当次 apply 正常、一重启就复发） | `vdi-autostart.desktop` 带旧版 GNOME 的 `X-GNOME-Autostart-Phase=Initialization`。Fedora 45（GNOME 49）起 `gnome-session` 不再管理「分阶段会话服务」，登录时直接跳过该项；同时 systemd 的 `xdg-autostart-generator` 把它翻译成 `ExecCondition=… "" "GNOME"`（即 `NotShowIn=GNOME`），在 GNOME 下恒为假。两条路都堵死 → 重启后 `vdi_webui_agent` 永远不会自启、31113 无人监听 | `apply`/`install` 从 desktop（含 deb 内原始副本）删除该键并改 644 权限，恢复登录自启动；`diagnose`/`verify` 会检查此键是否残留 |
 
 ### `sangfor-vdi-keepalive`：关掉 20 分钟固定计时登出
 

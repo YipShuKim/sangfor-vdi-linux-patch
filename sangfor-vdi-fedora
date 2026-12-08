@@ -37,7 +37,7 @@
 
 set -o pipefail
 
-PATCH_VERSION="2.0"
+PATCH_VERSION="2.1"
 
 CLIENT_DIR="/usr/local/sangfor/vdiclient"
 BIN_DIR="$CLIENT_DIR/bin"
@@ -45,6 +45,9 @@ LIB_DIR="$CLIENT_DIR/lib"
 COMPAT_DIR="$CLIENT_DIR/compat"          # 旧 ABI 兼容库（OpenLDAP 2.4）
 SYSTEMD_DROPIN="/etc/systemd/system/vdi_super_agent.service.d"
 MARKER=".sangfor-vdi-fedora-patch"
+# 登录自启动 desktop（vdi_webui_agent 由它拉起）；deb 里的原始副本用于重装后同样生效
+AUTOSTART_DESKTOP="/etc/xdg/autostart/vdi-autostart.desktop"
+AUTOSTART_DESKTOP_SRC="/opt/apps/com.sangfor.vdi/file/common/etc/xdg/autostart/vdi-autostart.desktop"
 
 # 客户端要求的旧符号版本
 NEED_OPENLDAP_VER="OPENLDAP_2.4_2"
@@ -1238,6 +1241,43 @@ disable_usbipd() {
     ok "已停用 vdi_usbipd（Fedora 上 USB 重定向不可用，该服务会无限重启）"
 }
 
+# 登录自启动：vdi-autostart.desktop 带旧版 GNOME 的 X-GNOME-Autostart-Phase 键。
+# Fedora 45（GNOME 49）起 gnome-session 不再管理「分阶段会话服务」，日志会报
+#   App vdi-autostart.desktop sets X-GNOME-Autostart-Phase,
+#   but gnome-session no longer manages session services
+# 并直接跳过这一项；同时 systemd 的 xdg-autostart-generator 把它翻译成
+#   ExecCondition=systemd-xdg-autostart-condition "" "GNOME"   （即 NotShowIn=GNOME）
+# 在 GNOME 会话下恒为假。两条路都被堵死，结果 vdi_webui_agent 永远不会自启，
+# 每次重启后点 VDI 都报「登录异常,请检查网络和服务器地址」（31113 无人监听）。
+# 该键是 GNOME 3.x 的老约定，新版本已不再使用，删掉即可恢复登录自启动。
+# 顺带把可执行位去掉（644）：generator 会对 autostart 目录里带 x 位的文件反复告警。
+fix_autostart_phase() {
+    local f removed=0 n=0
+    for f in "$AUTOSTART_DESKTOP" "$AUTOSTART_DESKTOP_SRC"; do
+        [ -f "$f" ] || continue
+        if grep -q '^[[:space:]]*X-GNOME-Autostart-Phase=' "$f" 2>/dev/null; then
+            if [ "$OPT_DRY_RUN" -eq 1 ]; then
+                log "[dry-run] 从 $f 移除 X-GNOME-Autostart-Phase（否则 GNOME 49+ 登录时跳过、agent 不自启）"
+            else
+                # 备份放到 /var/tmp：绝不能留在 autostart 目录，否则会被 generator 再次扫描
+                n=$((n + 1))
+                local bak="/var/tmp/$(basename "$f").bak-sangfor-$(date +%Y%m%d-%H%M%S)-$n"
+                cp -a "$f" "$bak" 2>/dev/null || true
+                sed -i '/^[[:space:]]*X-GNOME-Autostart-Phase=/d' "$f"
+                ok "已移除 $(basename "$f") 的 X-GNOME-Autostart-Phase（备份: $bak）"
+            fi
+            removed=1
+        fi
+        if [ "$OPT_DRY_RUN" -eq 0 ] && [ -x "$f" ]; then
+            chmod 644 "$f" 2>/dev/null || true
+        fi
+    done
+    if [ "$removed" -eq 0 ]; then
+        ok "登录自启动无需修改（未发现 X-GNOME-Autostart-Phase）"
+    fi
+    return 0
+}
+
 # postinst 会拉起"安装依赖"进度窗并留下标记；新发行版上 install_depend.sh 永远
 # 不会完成，客户端读到此标记就认为依赖不完整（CHECK_VER 返回 false 并拒绝登录）。
 post_install_cleanup() {
@@ -1256,6 +1296,7 @@ post_install_cleanup() {
     done
     clear_depend_flag
     disable_usbipd
+    fix_autostart_phase
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl try-restart vdi_super_agent.service >/dev/null 2>&1 || true
@@ -1439,6 +1480,8 @@ do_apply() {
     # 客户端据此判定"依赖未安装完整"，CHECK_VER 返回 false 并拒绝登录。
     clear_depend_flag
     disable_usbipd
+    # 修正登录自启动，否则重启后 vdi_webui_agent 不会被拉起
+    fix_autostart_phase
 
     if [ "$OPT_DRY_RUN" -eq 0 ]; then
         touch "$CLIENT_DIR/$MARKER" 2>/dev/null || true
@@ -1524,6 +1567,15 @@ do_verify() {
         rc=1
     else
         info "无活动图形会话，跳过 vdi_webui_agent 检查"
+    fi
+
+    # 登录自启动项若仍带 X-GNOME-Autostart-Phase，GNOME 49+ 会在下次登录时跳过它，
+    # 表现为「当次 apply 正常、重启后又登录异常」。
+    if [ -f "$AUTOSTART_DESKTOP" ] && grep -q '^[[:space:]]*X-GNOME-Autostart-Phase=' "$AUTOSTART_DESKTOP" 2>/dev/null; then
+        warn "$AUTOSTART_DESKTOP 仍带 X-GNOME-Autostart-Phase，重启后 vdi_webui_agent 不会自启（重跑 apply 修复）"
+        rc=1
+    else
+        ok "登录自启动项正常（无 X-GNOME-Autostart-Phase）"
     fi
 
     local real_count
@@ -1880,6 +1932,15 @@ do_diagnose() {
     if [ -f "$t" ]; then
         LD_LIBRARY_PATH="$(ldpath_for_check)" ldd "$t" 2>&1 \
             | grep -E 'not found|ldap|lber|QtCore|QtGui' | sed 's/^/  /'
+    fi
+    log ""
+    log "=== 7. 登录自启动 ==="
+    if [ ! -f "$AUTOSTART_DESKTOP" ]; then
+        log "vdi-autostart: 未安装（客户端可能未装）"
+    elif grep -q '^[[:space:]]*X-GNOME-Autostart-Phase=' "$AUTOSTART_DESKTOP" 2>/dev/null; then
+        log "vdi-autostart: 带 X-GNOME-Autostart-Phase，GNOME 49+ 登录时会跳过（重启后 agent 不自启）"
+    else
+        log "vdi-autostart: 正常（无 phase 键）"
     fi
 }
 
