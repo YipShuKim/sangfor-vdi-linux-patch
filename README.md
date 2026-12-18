@@ -9,7 +9,7 @@ Pop!_OS 26.04+、Fedora 40+ 等新系统上装得上、连得通。**
 
 | 文件 | 面向 | 做什么 |
 |---|---|---|
-| `sangfor-vdi-ubuntu` | Ubuntu / Debian / Mint / Pop!_OS 等 deb 系 | **只做兼容库**：OpenLDAP 2.4、OpenSSL 1.0、Qt4、系统识别、setuid 程序的库路径。客户端用 apt 正常安装 |
+| `sangfor-vdi-ubuntu` | Ubuntu / Debian / Mint / Pop!_OS 等 deb 系 | **兼容库与运行环境**：OpenLDAP 2.4、OpenSSL 1.0、Qt4、libidn1 / Heimdal gss、系统识别、setuid 程序的库路径、登录自启与 `vdi_webui_agent` 兜底拉起。客户端用 apt 正常安装 |
 | `sangfor-vdi-fedora` | Fedora / RHEL 系 | **从装客户端开始**：解官方 Ubuntu deb、执行其 `postinst`、装系统缺包，再打 Fedora 需要的兼容补丁 |
 | `sangfor-vdi-xkbcompat` | **Wayland 会话必装**（Xorg 不需要） | 修复云桌面里 ↑↓←→ / Home / End / Insert / Delete 等扩展键失效或错乱（XWayland 键盘描述 bug）。独立文件，可单独开关 |
 | `sangfor-vdi-cosmic` | Pop!_OS / COSMIC（Wayland + XWayland） | 修复 setuid `vdi_session` 连不上 Xwayland 导致“组件连接超时”，以及 `vdi_bar` 顶部控制栏透明区被合成成黑带。**只改当前用户，无需 sudo**，可单独开关 |
@@ -99,7 +99,7 @@ sudo ./sangfor-vdi-keepalive revert    # 恢复厂商默认
 
 ## 各补丁做什么
 
-### `sangfor-vdi-ubuntu`：五个兼容问题
+### `sangfor-vdi-ubuntu`：兼容问题与 Ubuntu 26.04 运行态修正
 
 | # | 现象 | 根因 | 处理方式 |
 |---|---|---|---|
@@ -108,6 +108,20 @@ sudo ./sangfor-vdi-keepalive revert    # 恢复厂商默认
 | 3 | 点图标无反应；`vdi_super_agent` 反复重启；日志 `get system name failed` | `super_agent` 用 `grep -w ID /etc/os-release` 判断系统，只认 `ubuntu/kylin/uos/centos`。`linuxmint`/`debian` 会让它 `exit(255)`，不创建 `super_agent.sock`，GUI 随即判定"另一个登录窗口在运行"而退出 | 只给 `vdi_super_agent.service` 挂载一份 `ID=ubuntu` 的 os-release 副本（systemd `BindReadOnlyPaths`），系统其余部分不受影响 |
 | 4 | 登录框不出现、CPU 100% | 依赖 Qt4。新发行版多数已移除；有的版本（如 rock-core PPA 的 `4.8.7+dfsg-7ubuntu4rock8`）会在 `QAbstractItemView::setItemDelegate → QMap` 迭代中死循环 | 使用 Ubuntu 官方构建的 Qt4 4.8.7，放到客户端 RPATH 里写死的 `/usr/local/Trolltech/Qt-4.8.7/lib` |
 | 5 | 登录成功后卡在"正在连接会话"，最终报**检测到客户端组件连接超时** | `vdi_session` / `rapp_session` 带 **setuid 位**。动态链接器对 setuid 程序会忽略 `LD_LIBRARY_PATH`，包装脚本对它无效，子进程加载不到 OpenLDAP 2.4，70ms 内退出。COSMIC 下还叠加一层：root 身份连 Xwayland 被拒 | 单独建 `compat/ldso/`，只放不与系统同名冲突的库，通过 `/etc/ld.so.conf.d/sangfor-vdi-compat.conf` 加入默认搜索路径；COSMIC 用 `sangfor-vdi-cosmic` 补 root X 授权 |
+
+Ubuntu 26.04.1 LTS（GNOME 50 / Wayland，内核 7.0）上实测补充（`apply` 自动处理）：
+
+| 问题 | 现象 / 根因 | 处理 |
+|---|---|---|
+| 包装脚本的 `argv[0]` 是 `xxx.real` | procps-ng 的 `pidof vdi_super_agent` 返回 1，`vdi_webui_agent.sh` 永远卡在等待循环，`127.0.0.1:31113` 无人监听，登录报「登录异常」 | 包装脚本改用 `exec -a <原路径> xxx.real` 保留原始 `argv[0]`（与 Fedora 脚本一致） |
+| `libidn.so.11` 与 Heimdal gss 缺库 | Ubuntu 26.04 只剩 libidn2；`compat/` 里的真实 OpenLDAP 2.4（bionic 构建）还依赖 `libgssapi.so.3`、`libkrb5.so.26` 等 9 个 Heimdal 库，新系统没有，`apply` 的链接自检会报 `libgssapi.so.3 libidn.so.11 not found` | 自动从 Ubuntu 18.04 归档取 `libidn11` 与 `libgssapi3-heimdal` 一组共 10 个库放进 `compat/`，并同步进 `compat/ldso/` 供 setuid 程序加载 |
+| `is_installing_depend` 标记残留 | `postinst` 创建该文件；`install_depend.sh` 不认 Ubuntu 26.04，标记一直留着，客户端据此认为依赖不完整（`CHECK_VER` 返回 false 后走退出等更新） | `apply` 清除该标记，`verify` 检查残留 |
+| `vdi-autostart.desktop` 带 `X-GNOME-Autostart-Phase` | GNOME 49+（含 GNOME 50）不再管理分阶段会话服务，登录时直接跳过该项；systemd generator 又把它翻成 `NotShowIn=GNOME`，重启后 `vdi_webui_agent` 不会自启 | `apply` 从 `/etc/xdg/autostart` 与 deb 原始副本中删掉该键并改为 644（备份到 `/var/tmp`） |
+| `vdi_usbipd` 无限重启 | Ubuntu 26.04 上客户端自带的 `usbip-core.ko` 不存在，服务每 5 秒重启直至 start-limit-hit；桌面连接不依赖它 | `apply` 检测到服务已失败或模块缺失时停用该单元 |
+| 打完补丁时图形会话早已登录 | autostart 早已跑过，`127.0.0.1:31113` 无人监听，登录报「登录异常,请检查网络和服务器地址」 | `apply` 从活动图形会话进程环境取 `DISPLAY`/`XAUTHORITY`，兜底拉起 `vdi_webui_agent.sh`；`verify` 一并核对 |
+
+GNOME 下 setuid 的 `vdi_session` 以 root 连 Xwayland 实测可直接成功（`XAUTHORITY` 随图形会话
+继承、root 可读取 auth 文件），不需要 `xhost` 授权；`sangfor-vdi-cosmic` 仍只用于 COSMIC。
 
 ### `sangfor-vdi-fedora`：Fedora 上额外踩到的坑
 
@@ -364,9 +378,11 @@ sudo BIONIC_BASE=http://mirror.example.com/ubuntu/pool ./sangfor-vdi-ubuntu appl
 `LD_LIBRARY_PATH`，只能让库出现在 ld.so 默认搜索路径里。补丁用专用 `ld.so.conf.d` 文件
 把影响面压到最小，`revert` 可完整撤销。
 
-**Fedora 上 USB 重定向能用吗？**
+**Fedora / Ubuntu 26.04 上 USB 重定向能用吗？**
 不能。客户端为 USB 重定向准备了预编译内核模块，但只覆盖 Kylin 与 Ubuntu 5.4/5.10 的内核；
-Fedora 内核模块名是 `usbip_core`，与其预期不符。桌面连接本身不受影响。可停用它避免反复重启：
+Fedora 内核模块名是 `usbip_core`，与其预期不符；Ubuntu 26.04 上客户端目录里直接没有
+`usbip-core.ko`。桌面连接本身不受影响。可停用它避免反复重启（`sangfor-vdi-ubuntu` /
+`sangfor-vdi-fedora` 的 `apply` 会自动处理）：
 
 ```bash
 sudo systemctl disable --now vdi_usbipd
@@ -450,10 +466,11 @@ sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor
 
 ## 已知限制
 
-- **已验证环境**：Linux Mint 22.3（Ubuntu 24.04 用户空间）、Fedora 45（GNOME/Wayland）与
-  Pop!_OS 26.04 LTS（COSMIC/Wayland），均为 x86_64。其他发行版应能工作但未逐一验证，
-  首次使用建议先 `diagnose` 再 `apply`。
-- Fedora 上 USB 重定向不可用（见上）。
+- **已验证环境**：Linux Mint 22.3（Ubuntu 24.04 用户空间）、Ubuntu 26.04.1 LTS（GNOME 50/Wayland）、
+  Fedora 45（GNOME/Wayland）与 Pop!_OS 26.04 LTS（COSMIC/Wayland），均为 x86_64。其他发行版应能
+  工作但未逐一验证，首次使用建议先 `diagnose` 再 `apply`。
+- Fedora 上 USB 重定向不可用；Ubuntu 26.04 上客户端自带 `usbip-core.ko` 缺失，`vdi_usbipd`
+  也会无限重启（`apply` 检测后停用，见上）。
 - 如果系统里装了有缺陷的 Qt4（如 rock-core），补丁只是绕开它（RPATH 优先加载内置版本），
   不会卸载系统包；其他依赖该系统 Qt4 的程序仍可能受影响。
 - `libaudio2` 是新系统普遍缺失的 Qt4 NAS 音频后端，下载失败不影响启动，只多一条链接警告。
@@ -465,6 +482,12 @@ sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor
 - 仅适配 glibc 系（Debian/Ubuntu/Fedora 等），不适用于 musl 发行版（Alpine 等）。
 - 保活 shim 与客户端版本绑定，升级后自动失效（回到厂商默认行为）。
 - `sangfor-vdi-xkbcompat` 只影响 `vdi_session`/`rapp_session`，但通过 `/etc/ld.so.preload` 全局预加载；shim 内部按进程名自我限制，其它进程不做任何事（文件写错 glibc 只会打印一行 `cannot be preloaded` 并继续，不会导致无法开机）。
+  Ubuntu 26.04 的 AppArmor 自带 `unix-chkpwd` profile，会拒绝 PAM 辅助程序读取 `/usr/local` 下的 shim，
+  于是 `sudo`/认证时可能看到 `object '.../libxkbcompat.so' ... cannot be preloaded ... ignored` 且
+  journal 记录 `apparmor="DENIED"`；这是无害噪音，不影响加载到 `vdi_session`/`rapp_session`。
+  如需消除，可在 `/etc/apparmor.d/local/unix-chkpwd` 加一行
+  `/usr/local/sangfor/vdiclient/compat/shim/libxkbcompat.so r,` 后
+  `sudo apparmor_parser -r /etc/apparmor.d/unix-chkpwd`。
 - `sangfor-vdi-cosmic` 只针对 COSMIC 的合成与 Xwayland 授权行为；GNOME/KDE 下不要装。
   `xhost +SI:localuser:root` 会放宽本机 root 对当前 X 会话的访问，退出会话即失效，`revert`
   也会移除；对多用户共用同一 X 会话的环境需自行评估。
@@ -510,6 +533,24 @@ Linux Mint 22.3（Ubuntu 24.04 用户空间，x86_64）：
   以 `vdi_session.real -i <sessid> -s 0` 启动后持续运行，X 窗口
   `[<domain-uid> - <desk-name>] (Vdi Session)` 正常显示远程桌面
 - 系统侧抽查：`curl` 仍链接 `libldap.so.2`（2.6），未被兼容库替换
+
+Ubuntu 26.04.1 LTS（GNOME 50 / Wayland，内核 7.0.0-48，x86_64，客户端 5.9.6.2154）：
+
+- `apt install` 官方 deb 后运行 `sangfor-vdi-ubuntu apply`：17 个可执行文件包装、2 个 setuid
+  程序经 `compat/ldso` 获得旧库；自动从 bionic 归档取 `libidn.so.11` 与 9 个 Heimdal gss 库
+  （共 10 个额外库）后 `ldd` 全部无 `not found`（仅剩 OpenSSL 1.0 无版本表 4 行无害警告）
+- 补上 `exec -a` 前 `pidof vdi_super_agent` 失败、`vdi_webui_agent.sh` 一直等待；修复后
+  `vdi_webui_agent` 监听 `127.0.0.1:31113`，`vdi_local_client` 日志到 `StartLoginPage` 并显示
+  登录框，`SET_SERVER`/`CHECK_VER` 请求返回正常
+- `vdi-autostart.desktop` 的 `X-GNOME-Autostart-Phase` 已移除（644），`is_installing_depend`
+  已清除，反复失败的 `vdi_usbipd` 已停用；`sangfor-vdi-xkbcompat` 编译并写入 `/etc/ld.so.preload`
+- setuid-root 辅助程序连 Xwayland `:0` 成功（`XOpenDisplay` 返回正常），无需 xhost；
+  `sangfor-vdi-cosmic` 未安装
+- 使用真实账号实际登录并打开云桌面成功，会话运行约 9 分钟后正常关闭
+  （`Spice client terminated (exitcode = 0)`）；`vdi_session` 日志为 `using evdev mapping`，
+  `/tmp/xkbcompat.log` 记录 shim 已被调用
+- 注：Ubuntu 26.04 AppArmor 的 `unix-chkpwd` 会对 `/etc/ld.so.preload` 里的 shim 报
+  `apparmor="DENIED"` 与 glibc `cannot be preloaded` 噪音，不影响会话与桌面；处理见「已知限制」
 
 Fedora Linux 45（Workstation，x86_64，kernel 7.2.15，Wayland 会话）：
 

@@ -3,7 +3,7 @@
 # sangfor-vdi-ubuntu
 #
 # 让深信服 aDesk / VDI Linux 客户端跑在 Ubuntu / Debian 系新版本上
-# （Ubuntu 24.04+、Debian 12+、Linux Mint 22+ 等）。客户端是在 Ubuntu 16.04/18.04、
+# （Ubuntu 24.04+、26.04，Debian 12+、Linux Mint 22+ 等）。客户端是在 Ubuntu 16.04/18.04、
 # CentOS 时代构建的，在新系统上会遇到五类问题，本脚本逐一处理：
 #
 #   1. 依赖 OpenLDAP 2.4（OPENLDAP_2.4_2）—— 新系统只有 OpenLDAP 2.5/2.6，
@@ -17,12 +17,18 @@
 #      4.8.7+dfsg-7ubuntu4rock8 会在 QMap 迭代中死循环，占满 CPU 且不显示登录框。
 #   5. vdi_session / rapp_session 是 setuid 程序，动态链接器会忽略 LD_LIBRARY_PATH，
 #      加载不到旧库就立即退出，表现为登录成功后"检测到客户端组件连接超时"。
+#   6. 新桌面/新系统的运行态问题（Ubuntu 26.04 / GNOME 50 实测）：bionic 真实
+#      OpenLDAP 2.4 引出的 libidn1 + Heimdal gss 缺库、包装脚本 argv[0] 致 pidof
+#      失败、postinst 残留 is_installing_depend 标记、vdi-autostart.desktop 的
+#      X-GNOME-Autostart-Phase 被 GNOME 49+ 跳过、vdi_usbipd 无限重启、图形会话
+#      早于补丁建立时 vdi_webui_agent 未监听 31113。
 #
-# 本脚本只做“兼容库”这件事：不安装客户端、不改客户端二进制、不猜发行版差异。
+# 本脚本只做“兼容库/运行环境”这件事：不安装客户端、不改客户端二进制、不猜发行版差异。
 # 客户端请用官方 deb 正常安装（sudo apt install ./com.sangfor.vdi_*.deb）。
 #
-# 所有改动都在客户端私有目录内完成，不降级系统软件包；唯一触及系统目录的是
-# /etc/ld.so.conf.d 下一个专用文件（第 5 条需要），revert 会完整回滚。
+# 所有改动都在客户端私有目录内完成，不降级系统软件包；唯一新增到系统目录的是
+# /etc/ld.so.conf.d 下一个专用文件（第 5 / 6 条需要），另会修正厂商写入的
+# vdi-autostart.desktop 与依赖标记，revert 时系统包不被改动。
 #
 # 其他发行版：Fedora / RHEL 系用 sangfor-vdi-fedora（会连 deb 安装一起处理）。
 # 关闭 20 分钟空闲自动登出：见 sangfor-vdi-keepalive（独立补丁）。
@@ -35,7 +41,7 @@
 
 set -o pipefail
 
-PATCH_VERSION="2.0"
+PATCH_VERSION="2.1"
 
 CLIENT_DIR="/usr/local/sangfor/vdiclient"
 BIN_DIR="$CLIENT_DIR/bin"
@@ -43,6 +49,9 @@ LIB_DIR="$CLIENT_DIR/lib"
 COMPAT_DIR="$CLIENT_DIR/compat"          # 旧 ABI 兼容库（OpenLDAP 2.4）
 SYSTEMD_DROPIN="/etc/systemd/system/vdi_super_agent.service.d"
 MARKER=".sangfor-vdi-ubuntu-patch"
+# 登录自启动 desktop（vdi_webui_agent 由它拉起）；deb 里的原始副本用于重装后同样生效
+AUTOSTART_DESKTOP="/etc/xdg/autostart/vdi-autostart.desktop"
+AUTOSTART_DESKTOP_SRC="/opt/apps/com.sangfor.vdi/file/common/etc/xdg/autostart/vdi-autostart.desktop"
 
 # 客户端要求的旧符号版本
 NEED_OPENLDAP_VER="OPENLDAP_2.4_2"
@@ -62,6 +71,11 @@ OPENLDAP24_DEB_BASE="${OPENLDAP24_DEB_BASE:-$BIONIC_BASE/main/o/openldap}"
 QT4_DEB_BASE="${QT4_DEB_BASE:-$BIONIC_BASE/universe/q/qt4-x11}"
 OPENSSL10_DEB_BASE="${OPENSSL10_DEB_BASE:-$BIONIC_BASE/main/o/openssl1.0}"
 LIBAUDIO2_DEB_BASE="${LIBAUDIO2_DEB_BASE:-$BIONIC_BASE/main/n/nas}"
+LIBIDN11_DEB_BASE="${LIBIDN11_DEB_BASE:-$BIONIC_BASE/main/libi/libidn}"
+LIBSASL2_DEB_BASE="${LIBSASL2_DEB_BASE:-$BIONIC_BASE/main/c/cyrus-sasl2}"
+LIBGSSAPI3_DEB_BASE="${LIBGSSAPI3_DEB_BASE:-$BIONIC_BASE/main/h/heimdal}"
+# 现代发行版已不再提供 libidn1（只剩 libidn2）；真实 OpenLDAP 2.4 的 Heimdal 依赖同理由这里补
+LIBIDN_SONAME="libidn.so.11"
 
 # 可选行为
 OPT_FORCE_QT=0
@@ -442,6 +456,103 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 其余缺失的基础库（libidn1 / Heimdal gss）
+# ---------------------------------------------------------------------------
+# 系统里是否已有某 SONAME（直接查文件比只查 ldconfig 缓存可靠）
+system_has_soname() {
+    local s="$1" p
+    for p in "/usr/lib64/$s" "/usr/lib/$s" "/lib64/$s" "/lib/$s" \
+             /usr/lib/*/"$s" /lib/*/"$s"; do
+        [ -e "$p" ] && return 0
+    done
+    pipe_match " $s " ldconfig -p && return 0
+    return 1
+}
+
+# 从 Ubuntu 18.04 的 deb 里取某个 SONAME 的库（实体文件 + 无版本软链）放进 compat/。
+fetch_lib_from_deb() {
+    local dest="$1" base="$2" pattern="$3" soname="$4"
+    shift 4
+    local tmp name f bn okc=0
+    tmp="$(mktemp -d)"
+    name="$(_deb_fetch "$base" "$tmp" "$pattern" "$@")" || { rm -rf "$tmp"; return 1; }
+    [ -n "$name" ] && [ -s "$tmp/$name" ] || { rm -rf "$tmp"; return 1; }
+    dpkg-deb -x "$tmp/$name" "$tmp/x" || { rm -rf "$tmp"; return 1; }
+    while IFS= read -r f; do
+        [ -f "$f" ] || continue
+        bn="$(basename "$f")"
+        cp -a "$f" "$dest/$bn"
+        ln -sf "$bn" "$dest/$soname"
+        okc=1
+    done <<EOF
+$(find "$tmp/x" -name "${soname}.*" -type f 2>/dev/null)
+EOF
+    rm -rf "$tmp"
+    [ "$okc" -eq 1 ]
+}
+
+# 现代发行版已换掉/移除的库，只能自带：
+#   libidn.so.11   ← Ubuntu 24.04+ 只剩 libidn2；客户端经 libcurl 依赖
+#   libgssapi.so.3 + Heimdal 一组 ← compat/ 里的 OpenLDAP 2.4 取自 bionic，构建时
+#   链接了 Heimdal（libgssapi.so.3、libkrb5.so.26…），而 Ubuntu 26.04 已无 Heimdal。
+# 这组库随后还会被 apply_ldso_whitelist 复制到 compat/ldso/，供 setuid 程序使用。
+apply_extra_sonames() {
+    _need_lib() {
+        local soname="$1" base="$2" pat="$3"
+        shift 3
+        system_has_soname "$soname" && return 0
+        if [ -f "$COMPAT_DIR/$soname" ]; then
+            ok "$soname 兼容库已就位"
+            return 0
+        fi
+        info "系统缺少 $soname，获取兼容库..."
+        run mkdir -p "$COMPAT_DIR"
+        if [ "$OPT_DRY_RUN" -eq 0 ] && fetch_lib_from_deb "$COMPAT_DIR" "$base" "$pat" "$soname" "$@"; then
+            chown 0:0 "$COMPAT_DIR/$soname"* 2>/dev/null || true
+            ok "$soname 兼容库已就位"
+            return 0
+        fi
+        if [ "$OPT_DRY_RUN" -eq 0 ]; then
+            warn "无法获取 $soname；若启动报该库缺失，请手工放入 $COMPAT_DIR/"
+            FAILED=$((FAILED + 1))
+        fi
+        return 1
+    }
+
+    _need_lib "$LIBIDN_SONAME" "$LIBIDN11_DEB_BASE" 'libidn11_[^"<>]+amd64\.deb' \
+        libidn11_1.33-2.2ubuntu2_amd64.deb \
+        libidn11_1.33-2.1ubuntu1.2_amd64.deb \
+        libidn11_1.33-2.1ubuntu1_amd64.deb
+
+    # 仅当 compat/ 里放了真实 OpenLDAP 2.4（现代 Ubuntu 的默认路径）才需要 Heimdal 组。
+    if [ -f "$COMPAT_DIR/libldap_r-2.4.so.2" ] || [ -f "$COMPAT_DIR/liblber-2.4.so.2" ]; then
+        _need_lib "libsasl2.so.2" "$LIBSASL2_DEB_BASE" 'libsasl2-2_[^"<>]+amd64\.deb' \
+            libsasl2-2_2.1.28+dfsg1-11ubuntu2_amd64.deb \
+            libsasl2-2_2.1.28+dfsg1-9ubuntu3_amd64.deb \
+            libsasl2-2_2.1.28+dfsg1-5ubuntu3_amd64.deb
+        _need_lib "libgssapi.so.3" "$LIBGSSAPI3_DEB_BASE" 'libgssapi3-heimdal_[^"<>]+amd64\.deb' \
+            libgssapi3-heimdal_7.5.0+dfsg-1_amd64.deb
+        _need_lib "libasn1.so.8" "$LIBGSSAPI3_DEB_BASE" 'libasn1-8-heimdal_[^"<>]+amd64\.deb' \
+            libasn1-8-heimdal_7.5.0+dfsg-1_amd64.deb
+        _need_lib "libhcrypto.so.4" "$LIBGSSAPI3_DEB_BASE" 'libhcrypto4-heimdal_[^"<>]+amd64\.deb' \
+            libhcrypto4-heimdal_7.5.0+dfsg-1_amd64.deb
+        _need_lib "libheimntlm.so.0" "$LIBGSSAPI3_DEB_BASE" 'libheimntlm0-heimdal_[^"<>]+amd64\.deb' \
+            libheimntlm0-heimdal_7.5.0+dfsg-1_amd64.deb
+        _need_lib "libkrb5.so.26" "$LIBGSSAPI3_DEB_BASE" 'libkrb5-26-heimdal_[^"<>]+amd64\.deb' \
+            libkrb5-26-heimdal_7.5.0+dfsg-1_amd64.deb
+        _need_lib "libroken.so.18" "$LIBGSSAPI3_DEB_BASE" 'libroken18-heimdal_[^"<>]+amd64\.deb' \
+            libroken18-heimdal_7.5.0+dfsg-1_amd64.deb
+        _need_lib "libheimbase.so.1" "$LIBGSSAPI3_DEB_BASE" 'libheimbase1-heimdal_[^"<>]+amd64\.deb' \
+            libheimbase1-heimdal_7.5.0+dfsg-1_amd64.deb
+        _need_lib "libwind.so.0" "$LIBGSSAPI3_DEB_BASE" 'libwind0-heimdal_[^"<>]+amd64\.deb' \
+            libwind0-heimdal_7.5.0+dfsg-1_amd64.deb
+        _need_lib "libhx509.so.5" "$LIBGSSAPI3_DEB_BASE" 'libhx509-5-heimdal_[^"<>]+amd64\.deb' \
+            libhx509-5-heimdal_7.5.0+dfsg-1_amd64.deb
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # 问题 3：super_agent 系统识别
 # ---------------------------------------------------------------------------
 # 客户端执行的是 `cat /etc/os-release | grep -w ID`，只接受这几个值。
@@ -585,7 +696,9 @@ if [ -n "$LD_PATH" ]; then
         export LD_LIBRARY_PATH="$LD_PATH"
     fi
 fi
-exec "$SANGFOR/bin/__PROG__.real" "$@"
+# 用 exec -a 保留原始 argv[0]：procps-ng 的 pidof 按 argv[0] 匹配，
+# 若这里是 xxx.real，vdi_webui_agent.sh 等脚本会一直等不到进程。
+exec -a "$SANGFOR/bin/__PROG__" "$SANGFOR/bin/__PROG__.real" "$@"
 EOF
     # 用 sed 填入程序名，避免 heredoc 里出现双引号变量
     sed -i "s/__PROG__/$prog/g" "$tmpf"
@@ -602,11 +715,14 @@ EOF
 # 启动 70ms 内即因 OPENLDAP_2.4_2 not found 退出，客户端报"组件连接超时"。
 #
 # 唯一可靠的办法是让旧库出现在 ld.so 默认搜索路径里。为了把影响面降到最小：
-#   - 单独建 compat/ldso/ 目录，只放 3 个与系统现有 SONAME 不冲突的库
+#   - 单独建 compat/ldso/ 目录，只放与系统现有 SONAME 不冲突的库
 #     （系统的 OpenLDAP 是 libldap.so.2，不是 libldap_r-2.4.so.2）
 #   - 通过 /etc/ld.so.conf.d 的一个专用文件挂进去，卸载只需删文件 + ldconfig
+# 列表里后面那些只有 compat/ 里确实存在（即上面 apply_extra_sonames 取到了）才会复制。
 LDSO_DIR_NAME="ldso"
-LDSO_WHITELIST="libldap_r-2.4.so.2 liblber-2.4.so.2 libaudio.so.2"
+LDSO_WHITELIST="libldap_r-2.4.so.2 liblber-2.4.so.2 libaudio.so.2 \
+    libidn.so.11 libgssapi.so.3 libasn1.so.8 libhcrypto.so.4 libheimntlm.so.0 \
+    libkrb5.so.26 libroken.so.18 libheimbase.so.1 libwind.so.0 libhx509.so.5"
 LDSO_CONF="/etc/ld.so.conf.d/sangfor-vdi-compat.conf"
 
 setuid_binaries() {
@@ -644,7 +760,7 @@ apply_ldso_whitelist() {
 # 由 sangfor-vdi-ubuntu 生成
 # 仅为带 setuid 位的 vdi_session / rapp_session 提供旧 ABI 库；
 # 动态链接器对 setuid 程序会忽略 LD_LIBRARY_PATH，只能走默认搜索路径。
-# 这里只放 3 个与系统现有 SONAME 不冲突的库；撤销时删除本文件并执行 ldconfig。
+# 这里只放与系统现有 SONAME 不冲突的库；撤销时删除本文件并执行 ldconfig。
 $ldir
 EOF
         chmod 644 "$LDSO_CONF"
@@ -878,6 +994,169 @@ apply_wrappers() {
     ok "已包装 $count 个可执行文件"
 }
 
+# ---------------------------------------------------------------------------
+# 新发行版上的运行态/自启动修正（Ubuntu 26.04 / GNOME 50 实测）
+# ---------------------------------------------------------------------------
+# 依赖标记：postinst 会创建 /etc/sangfor/vdiclient/is_installing_depend，
+# 正常由 install_depend.sh 完成后删除；该脚本不认新版本 Ubuntu，标记会一直留着，
+# 客户端据此判定"依赖未安装完整"，CHECK_VER 返回 false 并拒绝登录。
+clear_depend_flag() {
+    local f="/etc/sangfor/vdiclient/is_installing_depend"
+    [ -n "$OPT_ROOT" ] && f="$OPT_ROOT$f"
+    [ -f "$f" ] || return 0
+    if [ "$OPT_DRY_RUN" -eq 1 ]; then
+        log "[dry-run] 删除依赖标记 $f"
+        return 0
+    fi
+    run rm -f "$f"
+    ok "已清除依赖安装标记（客户端不再误判依赖缺失）"
+}
+
+# Ubuntu 26.04 上客户端自带的 usbip-core.ko 不存在，vdi_usbipd 每 5 秒重启一次
+# 直到 start-limit-hit；桌面连接不依赖它，仅在服务已失败或模块缺失时停用。
+disable_usbipd_if_broken() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    systemctl is-enabled --quiet vdi_usbipd.service 2>/dev/null || return 0
+    if systemctl is-failed --quiet vdi_usbipd.service 2>/dev/null \
+       || [ ! -e "$LIB_DIR/usbip-core.ko" ]; then
+        run systemctl disable --now vdi_usbipd.service >/dev/null 2>&1 || true
+        ok "已停用 vdi_usbipd（USB/IP 模块无法加载，该服务会无限重启）"
+    fi
+}
+
+# 登录自启动：vdi-autostart.desktop 带旧版 GNOME 的 X-GNOME-Autostart-Phase 键。
+# GNOME 49+（含 Ubuntu 26.04 的 GNOME 50）不再管理「分阶段会话服务」，日志会报
+#   App vdi-autostart.desktop sets X-GNOME-Autostart-Phase,
+#   but gnome-session no longer manages session services
+# 并直接跳过这一项；同时 systemd 的 xdg-autostart-generator 把它翻译成
+#   ExecCondition=systemd-xdg-autostart-condition "" "GNOME"   （即 NotShowIn=GNOME）
+# 在 GNOME 会话下恒为假。两条路都堵死 → vdi_webui_agent 永远不会自启。
+# 该键是 GNOME 3.x 的老约定，删掉即可；顺带去掉可执行位（644）避免 generator 告警。
+fix_autostart_phase() {
+    local f removed=0 n=0
+    for f in "$AUTOSTART_DESKTOP" "$AUTOSTART_DESKTOP_SRC"; do
+        [ -f "$f" ] || continue
+        if grep -q '^[[:space:]]*X-GNOME-Autostart-Phase=' "$f" 2>/dev/null; then
+            if [ "$OPT_DRY_RUN" -eq 1 ]; then
+                log "[dry-run] 从 $f 移除 X-GNOME-Autostart-Phase（否则 GNOME 49+ 登录时跳过、agent 不自启）"
+            else
+                # 备份放到 /var/tmp：绝不能留在 autostart 目录，否则会被 generator 再次扫描
+                n=$((n + 1))
+                local bak="/var/tmp/$(basename "$f").bak-sangfor-$(date +%Y%m%d-%H%M%S)-$n"
+                cp -a "$f" "$bak" 2>/dev/null || true
+                sed -i '/^[[:space:]]*X-GNOME-Autostart-Phase=/d' "$f"
+                ok "已移除 $(basename "$f") 的 X-GNOME-Autostart-Phase（备份: $bak）"
+            fi
+            removed=1
+        fi
+        if [ "$OPT_DRY_RUN" -eq 0 ] && [ -x "$f" ]; then
+            chmod 644 "$f" 2>/dev/null || true
+        fi
+    done
+    if [ "$removed" -eq 0 ]; then
+        ok "登录自启动无需修改（未发现 X-GNOME-Autostart-Phase）"
+    fi
+    return 0
+}
+
+# 运行态：vdi_webui_agent（登录异常的直接原因）。客户端登录前所有请求都发往
+# 127.0.0.1:31113，由 vdi_webui_agent 提供；它只在图形登录时由 vdi-autostart 拉起。
+# 若补丁打完时图形会话早已登录（或包装脚本 argv[0] 问题导致 autostart 等待失败），
+# 31113 无人监听，登录会报「登录异常,请检查网络和服务器地址」。apply 末尾兜底拉起。
+WEBUI_PORT_FILE="/run/sangfor/vdiclient/vdi_webui_agent.listen_port"
+
+webui_agent_listening() {
+    [ -s "$WEBUI_PORT_FILE" ] || return 1
+    if command -v ss >/dev/null 2>&1; then
+        pipe_match '127\.0\.0\.1:31113' ss -ltn
+        return $?
+    fi
+    pgrep -x vdi_webui_agent >/dev/null 2>&1
+}
+
+# 取活动图形会话的用户与其 DISPLAY/XAUTHORITY。Wayland 下 XAUTHORITY 是
+# /run/user/<uid>/.mutter-Xwaylandauth.XXXXXX 这种随机文件名，只能从进程 environ 取。
+graphical_session_env() {
+    command -v loginctl >/dev/null 2>&1 || return 1
+    local sid f2 f3 uid user pid envf disp auth
+    while read -r sid f2 f3 _rest; do
+        [ -n "${sid:-}" ] || continue
+        # 老版本 loginctl 输出 "ID USER SEAT TTY"（无 UID 列），新版本带 UID
+        case "$f2" in
+            ''|*[!0-9]*) user="$f2"; uid="$(id -u "$f2" 2>/dev/null)" ;;
+            *)           uid="$f2"; user="$f3" ;;
+        esac
+        [ -n "${user:-}" ] && [ -n "${uid:-}" ] || continue
+        [ "$uid" -ge 1000 ] 2>/dev/null || continue
+        [ "$(loginctl show-session "$sid" -p Active --value 2>/dev/null)" = "yes" ] || continue
+        case "$(loginctl show-session "$sid" -p Type --value 2>/dev/null)" in
+            x11|wayland) ;;
+            *) continue ;;
+        esac
+        for pid in $(pgrep -u "$user" 2>/dev/null); do
+            envf="/proc/$pid/environ"
+            [ -r "$envf" ] || continue
+            disp="$(tr '\0' '\n' <"$envf" 2>/dev/null | sed -n 's/^DISPLAY=//p' | head -n1)"
+            [ -n "$disp" ] || continue
+            auth="$(tr '\0' '\n' <"$envf" 2>/dev/null | sed -n 's/^XAUTHORITY=//p' | head -n1)"
+            printf '%s\t%s\t%s\n' "$user" "$disp" "$auth"
+            return 0
+        done
+    done <<<"$(loginctl list-sessions --no-legend 2>/dev/null)"
+    return 1
+}
+
+start_webui_agent_for() {
+    local user="$1" disp="$2" auth="$3" sh="$BIN_DIR/vdi_webui_agent.sh" i
+    [ -x "$sh" ] || { warn "缺少 $sh，无法拉起 vdi_webui_agent"; return 1; }
+    # 上一轮遗留的等待循环/看门狗先清掉，避免两份 softdog 互相 killall
+    pkill -u "$user" -f "$BIN_DIR/webui_agent_softdog.sh" 2>/dev/null || true
+    pkill -u "$user" -f "$BIN_DIR/vdi_webui_agent.sh" 2>/dev/null || true
+    pkill -u "$user" -x vdi_webui_agent 2>/dev/null || true
+    sleep 1
+    local -a envs=("DISPLAY=$disp")
+    [ -n "$auth" ] && envs+=("XAUTHORITY=$auth")
+    if command -v runuser >/dev/null 2>&1; then
+        # setsid -f：脱离当前会话/终端，apply 退出后 agent 继续由 softdog 守护
+        runuser -u "$user" -- setsid -f env "${envs[@]}" "$sh" >/dev/null 2>&1 </dev/null || true
+    else
+        warn "缺少 runuser（util-linux），无法切换到用户 $user 启动 agent"
+        return 1
+    fi
+    # agent 由 softdog 每 5 秒拉一次，留足余量
+    for i in $(seq 1 30); do
+        sleep 0.5
+        webui_agent_listening && return 0
+    done
+    return 1
+}
+
+ensure_webui_agent() {
+    if webui_agent_listening; then
+        ok "vdi_webui_agent 已在监听 127.0.0.1:31113"
+        return 0
+    fi
+    if [ "$OPT_DRY_RUN" -eq 1 ]; then
+        log "[dry-run] 若 vdi_webui_agent 未监听 127.0.0.1:31113，会按登录用户拉起 $BIN_DIR/vdi_webui_agent.sh"
+        return 0
+    fi
+    local sess user disp auth
+    sess="$(graphical_session_env 2>/dev/null)" || true
+    if [ -z "$sess" ]; then
+        warn "未发现活动图形会话，无法代为拉起 vdi_webui_agent；下次图形登录会由 vdi-autostart 拉起"
+        return 0
+    fi
+    IFS=$'\t' read -r user disp auth <<<"$sess"
+    info "为图形会话用户 $user 拉起 vdi_webui_agent（DISPLAY=$disp）..."
+    if start_webui_agent_for "$user" "$disp" "$auth"; then
+        ok "vdi_webui_agent 已就绪（127.0.0.1:31113）"
+        return 0
+    fi
+    warn "vdi_webui_agent 15 秒内未监听 127.0.0.1:31113，登录仍会报「登录异常」"
+    warn "排查: tail /var/log/sangfor/vdiclient/vdi_webui_agent.log"
+    return 1
+}
+
 # 本脚本面向 Ubuntu/Debian 系；其余发行版请用 sangfor-vdi-fedora。
 require_deb_family() {
     case "$PKG_FAMILY" in
@@ -899,7 +1178,7 @@ final_link_check() {
         ok "动态链接检查通过（无 not found）"
     else
         warn "仍有未解析的依赖: $nf"
-        warn "Qt/ldap/lber/audio 由本补丁提供，其余需系统包补齐"
+        warn "Qt/ldap/lber/audio/idn/gss 由本补丁提供，其余需系统包补齐"
         FAILED=$((FAILED + 1))
     fi
 }
@@ -915,6 +1194,8 @@ do_apply() {
 
     apply_openldap
     apply_openssl
+    # 现代发行版移除/换掉的基础库（libidn1、Heimdal gss 等）
+    apply_extra_sonames
     apply_os_release
     apply_qt
     apply_wrappers
@@ -929,6 +1210,13 @@ do_apply() {
             systemctl try-restart vdi_super_agent.service >/dev/null 2>&1 || true
         fi
     fi
+    # 依赖标记与登录自启动：不清除 / 不修正的话，重启或一次失败后客户端会
+    # 报「登录异常」/ 退出且不会再自愈（Ubuntu 26.04 / GNOME 50 实测）。
+    clear_depend_flag
+    disable_usbipd_if_broken
+    fix_autostart_phase
+    # 31113 没人监听时，登录会报「登录异常,请检查网络和服务器地址」（与网络无关）
+    ensure_webui_agent || FAILED=$((FAILED + 1))
 
     log ""
     if [ "$FAILED" -eq 0 ]; then
@@ -994,6 +1282,32 @@ do_verify() {
         else
             info "vdi_super_agent 当前未运行（登录时会由 vdi_update 拉起）"
         fi
+    fi
+
+    if webui_agent_listening; then
+        ok "vdi_webui_agent 已监听 127.0.0.1:31113"
+    elif [ -n "$(graphical_session_env 2>/dev/null)" ]; then
+        warn "vdi_webui_agent 未监听 127.0.0.1:31113，登录会报「登录异常,请检查网络和服务器地址」"
+        warn "修复: 重跑 apply，或在图形会话里执行 $BIN_DIR/vdi_webui_agent.sh"
+        rc=1
+    else
+        info "无活动图形会话，跳过 vdi_webui_agent 检查"
+    fi
+
+    # 登录自启动项若仍带 X-GNOME-Autostart-Phase，GNOME 49+ 会在下次登录时跳过它，
+    # 表现为「当次 apply 正常、重启后又登录异常」。
+    if [ -f "$AUTOSTART_DESKTOP" ] && grep -q '^[[:space:]]*X-GNOME-Autostart-Phase=' "$AUTOSTART_DESKTOP" 2>/dev/null; then
+        warn "$AUTOSTART_DESKTOP 仍带 X-GNOME-Autostart-Phase，重启后 vdi_webui_agent 不会自启（重跑 apply 修复）"
+        rc=1
+    else
+        ok "登录自启动项正常（无 X-GNOME-Autostart-Phase）"
+    fi
+
+    if [ -f "/etc/sangfor/vdiclient/is_installing_depend" ]; then
+        warn "残留依赖安装标记 /etc/sangfor/vdiclient/is_installing_depend（重跑 apply 清除）"
+        rc=1
+    else
+        ok "无残留依赖安装标记"
     fi
 
     local real_count
